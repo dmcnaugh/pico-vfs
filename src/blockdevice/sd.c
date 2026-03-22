@@ -257,8 +257,12 @@ static void _spi_init(void *_config) {
     gpio_init(config->cs);
     gpio_set_dir(config->cs, GPIO_OUT);
     gpio_pull_up(config->miso);
-    gpio_set_drive_strength(config->mosi, 1);
-    gpio_set_drive_strength(config->sclk, 1);
+    // gpio_disable_pulls(config->miso);
+    // gpio_disable_pulls(config->mosi);
+    // gpio_disable_pulls(config->sclk);
+    // gpio_disable_pulls(config->cs);
+    // gpio_set_drive_strength(config->mosi, 2);
+    // gpio_set_drive_strength(config->sclk, 2);
     spi_init(config->spi_inst, CONF_SD_INIT_FREQUENCY);
     spi_set_format(config->spi_inst, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
 

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.13...3.27)
 
 include(vendor/pico_sdk_import.cmake)
 include(pico_vfs.cmake)
-set(FAMILY rp2040)
+set(FAMILY rp2350)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
