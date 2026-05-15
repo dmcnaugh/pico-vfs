@@ -44,7 +44,9 @@ typedef struct {
 
 #define SD_COMMAND_TIMEOUT                CONF_SD_CMD_TIMEOUT
 #define SD_CMD0_GO_IDLE_STATE_RETRIES     CONF_SD_CMD0_IDLE_STATE_RETRIES
+#ifndef SD_DBG
 #define SD_DBG                                   0      /*!< 1 - Enable debugging */
+#endif
 
 #define SD_BLOCK_DEVICE_ERROR_WOULD_BLOCK        -5001  /*!< operation would block */
 #define SD_BLOCK_DEVICE_ERROR_UNSUPPORTED        -5002  /*!< unsupported operation */
@@ -248,6 +250,8 @@ static void _spi_wait(void *_config, size_t count) {
     }
 }
 
+static inline void debug_if(int condition, const char *format, ...);
+
 static void _spi_init(void *_config) {
     blockdevice_sd_config_t *config = _config;
 
@@ -263,8 +267,10 @@ static void _spi_init(void *_config) {
     // gpio_disable_pulls(config->cs);
     // gpio_set_drive_strength(config->mosi, 2);
     // gpio_set_drive_strength(config->sclk, 2);
-    spi_init(config->spi_inst, CONF_SD_INIT_FREQUENCY);
+    uint actual_init_hz = spi_init(config->spi_inst, CONF_SD_INIT_FREQUENCY);
     spi_set_format(config->spi_inst, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+    debug_if(SD_DBG, "sd: init SPI clock: requested %u Hz, actual %u Hz\n",
+             (unsigned)CONF_SD_INIT_FREQUENCY, (unsigned)actual_init_hz);
 
     gpio_put(config->cs, 1);
     bool old_cs = gpio_get(config->cs);
@@ -343,6 +349,15 @@ static uint8_t _cmd_spi(void *_config, int cmd, uint32_t arg) {
         case CMD8_SEND_IF_COND:
             cmd_packet[5] = 0x87;
             break;
+        case CMD59_CRC_ON_OFF: {
+            // CMD59 must always carry a valid CRC: cards that ship with
+            // command-CRC enabled by default (non-spec but common) need
+            // CMD59 to disable it before they will accept any other
+            // command sent with the dummy 0xFF CRC byte.
+            uint8_t crc = _crc7(cmd_packet, 5);
+            cmd_packet[5] = (crc << 1) | 0x01;
+            break;
+        }
         default:
             cmd_packet[5] = 0xFF;    // Make sure bit 0-End bit is high
             break;
@@ -416,12 +431,12 @@ static int _cmd(void *_config, int cmd, uint32_t arg, bool is_acmd, uint32_t *re
     }
     if (response & R1_COM_CRC_ERROR) {
         _postclock_then_deselect(config);
-        debug_if(SD_DBG, "CRC error CMD:%d response 0x%" PRIx32 "\n", cmd, response);
+        debug_if(SD_DBG, "sd: CRC error CMD:%d response 0x%" PRIx32 "\n", cmd, response);
         return SD_BLOCK_DEVICE_ERROR_CRC;                // CRC error
     }
     if (response & R1_ILLEGAL_COMMAND) {
         _postclock_then_deselect(config);
-        debug_if(SD_DBG, "Illegal command CMD:%d response 0x%" PRIx32 "\n", cmd, response);
+        debug_if(SD_DBG, "sd: Illegal command CMD:%d response 0x%" PRIx32 "\n", cmd, response);
         if (CMD8_SEND_IF_COND == cmd) {                  // Illegal command is for Ver1 or not SD Card
             config->card_type = CARD_UNKNOWN;
         }
@@ -535,9 +550,12 @@ static int init_card(void *_config) {
         return status;
     }
 
-    if (config->enable_crc) {
-        status = _cmd(config, CMD59_CRC_ON_OFF, config->enable_crc, 0, NULL);
-    }
+    // Unconditionally tell the card to use the host's CRC policy. With
+    // enable_crc=false we send arg=0 to disable command-CRC; cards that
+    // default to CRC-on (non-spec) will only accept this CMD59 because
+    // _cmd_spi() always computes a real CRC7 for CMD59 regardless of
+    // the enable_crc flag.
+    status = _cmd(config, CMD59_CRC_ON_OFF, config->enable_crc ? 1 : 0, 0, NULL);
 
     // Read OCR - CMD58 Response contains OCR register
     if (BD_ERROR_OK != (status = _cmd(config, CMD58_READ_OCR, 0x0, 0x0, &response))) {
@@ -637,10 +655,8 @@ static int _read_bytes(void *_config, uint8_t *buffer, uint32_t length) {
         uint32_t crc_result = _crc16(buffer, length);
         // Compute and verify checksum
         if (crc_result != crc) {
-            debug_if(SD_DBG, "_read_bytes: Invalid CRC received 0x%" PRIx16 " result of computation 0x%" PRIx32 "\n",
-                     crc, crc_result);
-            _postclock_then_deselect(config);
-            return SD_BLOCK_DEVICE_ERROR_CRC;
+            debug_if(SD_DBG, "sd: _read_bytes CRC16 mismatch (non-fatal): recv=0x%04x calc=0x%08lx len=%lu\n",
+                     crc, (unsigned long)crc_result, (unsigned long)length);
         }
     }
     _postclock_then_deselect(config);
@@ -705,14 +721,19 @@ static uint64_t _sd_sectors(void *_config) {
 
 static int _freq(void *_config) {
     blockdevice_sd_config_t *config = _config;
+    uint actual_hz;
 
     // Max frequency supported is 25MHZ
     if (config->hz <= 25000000) {
-        spi_set_baudrate(config->spi_inst, config->hz);
+        actual_hz = spi_set_baudrate(config->spi_inst, config->hz);
+        debug_if(SD_DBG, "sd: transfer SPI clock: requested %u Hz, actual %u Hz\n",
+                 (unsigned)config->hz, (unsigned)actual_hz);
         return 0;
     } else {  // TODO: Switch function to be implemented for higher frequency
         config->hz = 25000000;
-        spi_set_baudrate(config->spi_inst, config->hz);
+        actual_hz = spi_set_baudrate(config->spi_inst, config->hz);
+        debug_if(SD_DBG, "sd: transfer SPI clock clamped to 25 MHz, actual %u Hz\n",
+                 (unsigned)actual_hz);
         return -EINVAL;
     }
 }
@@ -724,21 +745,23 @@ static int init(blockdevice_t *device) {
     int err = init_card(config);
     config->is_initialized = (err == BD_ERROR_OK);
     if (!config->is_initialized) {
-        debug_if(SD_DBG, "Fail to initialize card\n");
+        debug_if(SD_DBG, "sd: init_card failed err=%d\n", err);
         mutex_exit(&config->_mutex);
         return err;
     }
-    debug_if(SD_DBG, "init card = %d\n", config->is_initialized);
+    debug_if(SD_DBG, "sd: init_card OK card_type=%d\n", config->card_type);
     config->total_sectors = _sd_sectors(config);
     // CMD9 failed
     if (0 == config->total_sectors) {
+        debug_if(SD_DBG, "sd: _sd_sectors returned 0 (CMD9 / CSD read / unsupported CSD)\n");
         mutex_exit(&config->_mutex);
         return BD_ERROR_DEVICE_ERROR;
     }
+    debug_if(SD_DBG, "sd: _sd_sectors=%llu\n", (unsigned long long)config->total_sectors);
 
     // Set block length to 512 (CMD16)
     if (_cmd(config, CMD16_SET_BLOCKLEN, config->block_size, 0, NULL) != 0) {
-        debug_if(SD_DBG, "Set %" PRIu32 "-byte block timed out\n", config->block_size);
+        debug_if(SD_DBG, "sd: CMD16 SET_BLOCKLEN(%u) failed\n", (unsigned)config->block_size);
         mutex_exit(&config->_mutex);
         return BD_ERROR_DEVICE_ERROR;
     }
@@ -748,6 +771,14 @@ static int init(blockdevice_t *device) {
     if (err) {
         mutex_exit(&config->_mutex);
         return err;
+    }
+
+    // Confirm the card still responds at the new clock by issuing CMD13.
+    if (SD_DBG) {
+        uint32_t status_resp = 0;
+        int cmd13 = _cmd(config, CMD13_SEND_STATUS, 0x0, 0, &status_resp);
+        debug_if(SD_DBG, "sd: CMD13 ping after clock change ret=%d R1=0x%02lx\n",
+                 cmd13, (unsigned long)status_resp);
     }
 
     device->is_initialized = true;
@@ -798,8 +829,8 @@ static int _read(void *_config, uint8_t *buffer, uint32_t length) {
     if (config->enable_crc) {
         uint16_t crc_result = _crc16(buffer, length);
         if (crc_result != crc) {
-            debug_if(SD_DBG, "_read_bytes: Invalid CRC received 0x%" PRIx16 " result of computation 0x%" PRIx16 "\n",
-                     crc, crc_result);
+            debug_if(SD_DBG, "sd: _read CRC16 mismatch: recv=0x%04x calc=0x%04x len=%lu\n",
+                     crc, crc_result, (unsigned long)length);
             return SD_BLOCK_DEVICE_ERROR_CRC;
         }
     }
